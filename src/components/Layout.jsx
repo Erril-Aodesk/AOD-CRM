@@ -11,6 +11,7 @@ export default function Layout() {
   const { profile, role, perms, objectTypes, signOut } = useAuth()
   const [open, setOpen] = useState(false)
   const [totalLeads, setTotalLeads] = useState(null)
+  const [dialedToday, setDialedToday] = useState(null)
   const nav = useNavigate()
   const visibleTypes = objectTypes.filter(ot => perms?.canView(ot.id))
 
@@ -25,6 +26,33 @@ export default function Layout() {
     })
     return () => { cancelled = true }
   }, [visibleTypes.map(ot => ot.id).join(','), profile?.org_id])
+
+  // "Call Count for Today" = status_history rows logged today (across every
+  // record type the agent can see) for records they own — no changed_by
+  // column exists, so ownership stands in for "who called". Admins/managers
+  // don't dial leads themselves, so this is skipped for them. Resets at 5am
+  // PH time (UTC+8, no DST) rather than UTC midnight.
+  useEffect(() => {
+    if (perms?.isManager || !profile?.id || !profile?.org_id || visibleTypes.length === 0) {
+      setDialedToday(null)
+      return
+    }
+    let cancelled = false
+    const now = new Date()
+    const start = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate(), 21, 0, 0, 0))
+    if (start > now) start.setUTCDate(start.getUTCDate() - 1)
+    const end = new Date(start); end.setUTCDate(end.getUTCDate() + 1)
+    Promise.all(visibleTypes.map(ot =>
+      supabase.from('status_history')
+        .select('id, records!inner(owner_id)', { count: 'exact', head: true })
+        .eq('org_id', profile.org_id).eq('object_type_id', ot.id).eq('records.owner_id', profile.id)
+        .gte('changed_at', start.toISOString()).lt('changed_at', end.toISOString())
+    )).then(results => {
+      if (cancelled) return
+      setDialedToday(results.reduce((n, { count }) => n + (count || 0), 0))
+    })
+    return () => { cancelled = true }
+  }, [visibleTypes.map(ot => ot.id).join(','), profile?.org_id, profile?.id, perms?.isManager])
 
   const Item = ({ to, icon: Icon, children, end }) => (
     <NavLink to={to} end={end} onClick={() => setOpen(false)}
@@ -100,6 +128,11 @@ export default function Layout() {
             {totalLeads !== null && (
               <span className="hidden sm:inline-flex items-center rounded-full bg-black/5 px-2.5 py-1 text-xs font-medium text-muted">
                 {totalLeads.toLocaleString()} leads
+              </span>
+            )}
+            {dialedToday !== null && (
+              <span className="hidden sm:inline-flex items-center rounded-full bg-black/5 px-2.5 py-1 text-xs font-medium text-muted">
+                Call Count for Today: {dialedToday}
               </span>
             )}
             <NotificationBell />
