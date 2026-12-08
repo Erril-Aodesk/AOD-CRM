@@ -5,9 +5,12 @@ import { useAuth } from '../context/AuthContext'
 import { coerceDefaultValue } from '../components/DynamicField'
 import { matchField } from '../lib/fieldMatch'
 import { fetchAllPages } from '../lib/fetchAllPages'
-import { Upload, CheckCircle2 } from 'lucide-react'
+import { Upload, CheckCircle2, AlertTriangle } from 'lucide-react'
 
 const normalizePhone = (v) => String(v ?? '').replace(/[^0-9]/g, '')
+
+const describeError = (e) =>
+  [e?.message || String(e), e?.details, e?.hint, e?.code && `code ${e.code}`].filter(Boolean).join(' — ')
 
 export default function ImportExcel() {
   const { objectTypes, fields, perms, profile } = useAuth()
@@ -18,14 +21,29 @@ export default function ImportExcel() {
   const [map, setMap] = useState({})
   const [result, setResult] = useState(null)
   const [busy, setBusy] = useState(false)
+  const [error, setError] = useState(null)
 
   const defs = fields.filter(f => f.object_type_id === otId).sort((a,b)=>a.sort_order-b.sort_order)
 
   const onFile = async (file) => {
-    const buf = await file.arrayBuffer()
-    const wb = XLSX.read(buf)
-    const ws = wb.Sheets[wb.SheetNames[0]]
-    const json = XLSX.utils.sheet_to_json(ws, { defval: '' })
+    setError(null)
+    setResult(null)
+    let json
+    try {
+      const buf = await file.arrayBuffer()
+      const wb = XLSX.read(buf)
+      const ws = wb.Sheets[wb.SheetNames[0]]
+      json = XLSX.utils.sheet_to_json(ws, { defval: '' })
+    } catch (e) {
+      setRows([]); setHeaders([])
+      setError({ title: `Couldn't read "${file.name}"`, messages: [describeError(e)] })
+      return
+    }
+    if (!json.length) {
+      setRows([]); setHeaders([])
+      setError({ title: `No rows found in "${file.name}"`, messages: ['The first sheet is empty, or has a header row but no data under it.'] })
+      return
+    }
     setRows(json)
     const hs = json.length ? Object.keys(json[0]) : []
     setHeaders(hs)
@@ -42,8 +60,20 @@ export default function ImportExcel() {
   const isBlank = (v) => v === undefined || v === null || v === '' || (Array.isArray(v) && v.length === 0)
 
   const runImport = async () => {
-    setBusy(true)
+    setBusy(true); setError(null); setResult(null)
+    try {
+      await doImport()
+    } catch (e) {
+      setError({ title: 'Import stopped — nothing further was saved', messages: [describeError(e)] })
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const doImport = async () => {
     const ot = objectTypes.find(o => o.id === otId)
+    if (!ot) throw new Error('Record type not found. Refresh the page and try again.')
+    if (!profile?.id) throw new Error('Your profile has not loaded. Sign out and back in, then try again.')
 
     // Duplicate check is keyed on whichever field is the phone field for this
     // record type, and only runs if that field is actually mapped to a column.
@@ -66,9 +96,13 @@ export default function ImportExcel() {
           data.forEach(r => phoneToId.set(r.phone_digits, r.id))
         } else {
           // Fallback if the RPC hasn't been deployed yet — same result, slower.
+          // Throws on a failed page: a partial phone list would let duplicates
+          // through, so the import must stop rather than carry on with it.
           const existing = await fetchAllPages(
-            () => supabase.from('records').select(`id, value:data->>${phoneKey}`).eq('object_type_id', otId)
-          )
+            () => supabase.from('records').select(`id, value:data->>${phoneKey}`).eq('object_type_id', otId),
+            undefined,
+            { throwOnError: true }
+          ).catch(e => { throw new Error(`Couldn't check existing leads for duplicate phone numbers: ${describeError(e)}`) })
           existing.forEach(r => { const n = normalizePhone(r.value); if (n) phoneToId.set(n, r.id) })
         }
       }
@@ -131,24 +165,51 @@ export default function ImportExcel() {
       payload.push({ org_id: ot.org_id, object_type_id: otId, owner_id: ot.default_agent_id || profile.id, created_by: profile.id, data: fullData })
     })
 
+    // message -> number of rows it affected, so the same error repeated across
+    // many batches shows once with a count instead of flooding the page.
+    const problems = new Map()
+    const addProblem = (msg, n) => problems.set(msg, (problems.get(msg) || 0) + n)
+
     // insert new records in chunks of 500
     let ok = 0, fail = 0
     for (let i = 0; i < payload.length; i += 500) {
-      const { error, count } = await supabase.from('records').insert(payload.slice(i, i+500), { count: 'exact' })
-      if (error) fail += payload.slice(i, i+500).length; else ok += (count ?? payload.slice(i,i+500).length)
+      const batch = payload.slice(i, i+500)
+      const { error, count } = await supabase.from('records').insert(batch, { count: 'exact' })
+      if (error) {
+        fail += batch.length
+        addProblem(`Adding new leads failed: ${describeError(error)}`, batch.length)
+      } else ok += (count ?? batch.length)
     }
 
     // Fill in only whatever's currently blank on each matched existing
     // record — anything already filled in is left alone, "Assigned to"
     // (owner_id) is never touched by an import, and Status can never appear
     // here at all since it was excluded from explicitData above.
-    let updated = 0
+    let updated = 0, updateFail = 0
     if (mergeGroups.size > 0) {
       const ids = [...mergeGroups.keys()]
-      const { data: existingRecords } = await supabase.from('records').select('id, data').in('id', ids)
-      const currentById = new Map((existingRecords || []).map(r => [r.id, { ...(r.data || {}) }]))
-      for (const [id, incomingRows] of mergeGroups) {
-        const merged = currentById.get(id) || {}
+      // Chunked because the ids go in the request URL, which a few hundred
+      // UUIDs would push past the server's length limit.
+      const currentById = new Map()
+      let readErr = null
+      for (let i = 0; i < ids.length && !readErr; i += 200) {
+        const { data, error } = await supabase.from('records').select('id, data').in('id', ids.slice(i, i + 200))
+        if (error) readErr = error
+        else data.forEach(r => currentById.set(r.id, { ...(r.data || {}) }))
+      }
+      if (readErr) {
+        // Without the current values there's no way to tell which fields are
+        // blank, so skip merging entirely rather than risk overwriting.
+        updateFail = ids.length
+        addProblem(`Couldn't load the existing leads to fill in their missing details: ${describeError(readErr)}`, ids.length)
+      }
+      for (const [id, incomingRows] of readErr ? [] : mergeGroups) {
+        if (!currentById.has(id)) {
+          updateFail++
+          addProblem('A matching existing lead could not be opened (you may not have access to it)', 1)
+          continue
+        }
+        const merged = currentById.get(id)
         let changed = false
         incomingRows.forEach(incoming => {
           Object.entries(incoming).forEach(([k, v]) => {
@@ -156,13 +217,26 @@ export default function ImportExcel() {
           })
         })
         if (changed) {
-          const { error } = await supabase.from('records').update({ data: merged }).eq('id', id)
-          if (!error) updated++
+          const { error, count } = await supabase.from('records').update({ data: merged }, { count: 'exact' }).eq('id', id)
+          if (error) {
+            updateFail++
+            addProblem(`Filling in missing details on an existing lead failed: ${describeError(error)}`, 1)
+          } else if (count === 0) {
+            // RLS hides a blocked update as "0 rows changed" rather than an error.
+            updateFail++
+            addProblem('Filling in missing details on an existing lead was blocked (your role may not have Edit access to it)', 1)
+          } else updated++
         }
       }
     }
 
-    setBusy(false); setResult({ ok, fail, duplicates, updated })
+    setResult({ ok, fail, duplicates, updated, updateFail })
+    if (problems.size > 0) {
+      setError({
+        title: 'Some rows were not saved',
+        messages: [...problems].map(([msg, n]) => n > 1 ? `${msg} (${n} rows)` : msg)
+      })
+    }
   }
 
   return (
@@ -173,10 +247,16 @@ export default function ImportExcel() {
       <div className="card mt-5 p-5 space-y-5">
         <div>
           <label className="label">Record type</label>
-          <select className="input" value={otId} onChange={e => { setOtId(e.target.value); setRows([]); setHeaders([]) }}>
+          <select className="input" value={otId} onChange={e => { setOtId(e.target.value); setRows([]); setHeaders([]); setError(null); setResult(null) }}>
             <option value="">Choose a record type…</option>
             {creatable.map(ot => <option key={ot.id} value={ot.id}>{ot.name}</option>)}
           </select>
+          {creatable.length === 0 && (
+            <p className="mt-2 text-sm text-muted">
+              Your role isn't allowed to create any record type, so there's nothing to import into.
+              Ask a Super Admin to turn on <strong>Create</strong> for your role in Admin → Permissions, then sign out and back in.
+            </p>
+          )}
         </div>
 
         {otId && (
@@ -214,7 +294,17 @@ export default function ImportExcel() {
             <CheckCircle2 size={16} /> Imported {result.ok} new record{result.ok === 1 ? '' : 's'}
             {result.updated ? `, filled in missing details (never Status) on ${result.updated} existing record${result.updated === 1 ? '' : 's'} matched by phone number` : ''}
             {result.duplicates ? `, skipped ${result.duplicates} duplicate${result.duplicates === 1 ? '' : 's'} within the file` : ''}
-            {result.fail ? `, ${result.fail} failed` : ''}.
+            {result.fail ? `, ${result.fail} failed` : ''}
+            {result.updateFail ? `, ${result.updateFail} existing record${result.updateFail === 1 ? '' : 's'} could not be updated` : ''}.
+          </div>
+        )}
+
+        {error && (
+          <div className="rounded-lg bg-danger/10 px-3 py-2 text-sm text-danger">
+            <p className="flex items-center gap-2 font-medium"><AlertTriangle size={16} /> {error.title}</p>
+            <ul className="mt-1 list-disc space-y-0.5 pl-6">
+              {error.messages.map((m, i) => <li key={i} className="break-words">{m}</li>)}
+            </ul>
           </div>
         )}
       </div>
